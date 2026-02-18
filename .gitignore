@@ -1,0 +1,205 @@
+# ============================================================================
+# Build Directories
+# ============================================================================
+build/
+cmake-build-*/
+out/
+bin/
+lib/
+Debug/
+Release/
+RelWithDebInfo/
+MinSizeRel/
+
+# ============================================================================
+# IDE and Editor Files
+# ============================================================================
+# Visual Studio Code
+.vscode/
+*.code-workspace
+
+# Visual Studio
+.vs/
+*.vcxproj*
+*.sln
+*.suo
+*.user
+*.filters
+
+# JetBrains / CLion
+.idea/
+*.iml
+*.ipr
+*.iws
+.cmake/
+
+# Xcode
+*.xcworkspace
+*.xcodeproj
+DerivedData/
+xcuserdata/
+
+# Vim / Emacs / Nano
+*.swp
+*.swo
+*~
+.*.swp
+.*.swo
+*.bak
+*.orig
+
+# Sublime Text
+*.sublime-*
+
+# ============================================================================
+# Compiled Object Files and Binaries
+# ============================================================================
+*.o
+*.obj
+*.elf
+
+# Libraries
+*.a
+*.lib
+*.la
+*.lo
+
+# Shared objects
+*.so
+*.so.*
+*.dylib
+*.dll
+
+# Executables
+*.exe
+*.out
+*.app
+
+# ============================================================================
+# CMake Generated Files
+# ============================================================================
+CMakeCache.txt
+CMakeFiles/
+CMakeScripts/
+Testing/
+Makefile
+Makefile.in
+cmake_install.cmake
+install_manifest.txt
+compile_commands.json
+CTestTestfile.cmake
+deps/
+_deps/
+
+# CMake user presets (but keep the main presets file)
+CMakeUserPresets.json
+
+# ============================================================================
+# Testing and Debugging
+# ============================================================================
+# Test outputs
+Testing/
+test-results/
+*.test
+
+# Core dumps
+core
+core.*
+*.core
+vgcore.*
+
+# Profiling
+gmon.out
+*.prof
+*.gcda
+*.gcno
+*.gcov
+coverage.info
+coverage/
+htmlcov/
+
+# Debugging
+*.dSYM/
+*.su
+*.idb
+*.pdb
+
+# ============================================================================
+# Package Manager Files
+# ============================================================================
+# Conan
+conaninfo.txt
+conanbuildinfo.*
+conan.lock
+
+# vcpkg
+vcpkg_installed/
+
+# Hunter
+HunterGate.cmake
+
+# ============================================================================
+# OS Generated Files
+# ============================================================================
+# macOS
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+
+# Windows
+Thumbs.db
+Thumbs.db:encryptable
+desktop.ini
+$RECYCLE.BIN/
+
+# Linux
+*~
+.fuse_hidden*
+.directory
+.Trash-*
+.nfs*
+
+# ============================================================================
+# Temporary Files
+# ============================================================================
+*.tmp
+*.temp
+*.log
+*.cache
+*.pid
+*.seed
+*.pid.lock
+
+# ============================================================================
+# Documentation Build Artifacts
+# ============================================================================
+docs/_build/
+docs/_static/
+docs/_templates/
+*.doxygen
+Doxyfile
+doxygen/
+
+# ============================================================================
+# Backup Files
+# ============================================================================
+*.bak
+*.backup
+*.orig
+*.rej
+*.patch
+*.diff
+
+# ============================================================================
+# Project Specific (add any project-specific ignores below)
+# ============================================================================
+# Generated images from examples
+*.png
+*.jpg
+*.gif
+*.bmp
+*.ppm
+*.pgm
