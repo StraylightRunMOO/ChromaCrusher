@@ -82,7 +82,6 @@ CMakeCache.txt
 CMakeFiles/
 CMakeScripts/
 Testing/
-Makefile
 Makefile.in
 cmake_install.cmake
 install_manifest.txt

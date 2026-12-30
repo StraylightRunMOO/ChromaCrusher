@@ -1,223 +1,85 @@
-cmake_minimum_required(VERSION 3.14)
-project(ChromaCrusher 
-    VERSION 4.0.0
-    DESCRIPTION "Production-grade color quantization with runtime SIMD dispatch"
-    LANGUAGES C CXX
-)
-
-# ============================================================================
-# Options
-# ============================================================================
-
-option(CC_BUILD_EXAMPLES "Build example programs" ON)
-option(CC_BUILD_TESTS "Build test suite" ON)
+cmake_minimum_required(VERSION 3.16)
+project(ChromaCrusher VERSION 5.0.0 LANGUAGES C CXX)
+include(GNUInstallDirs)
+include(CTest)
+include(CMakePackageConfigHelpers)
+option(CC_BUILD_TESTS "Build tests" ON)
+option(CC_BUILD_EXAMPLES "Build examples" ON)
 option(CC_BUILD_BENCHMARKS "Build benchmarks" ON)
-option(CC_ENABLE_OPENMP "Enable OpenMP parallelization" ON)
-option(CC_USE_OKLAB "Use Oklab color space instead of YCbCr" OFF)
-option(CC_ENABLE_DITHER "Enable Stucki dithering" ON)
-option(CC_ENABLE_ALPHA "Enable alpha channel support" OFF)
-option(CC_FIXED_POINT_DITHER "Use fixed-point arithmetic for dithering" OFF)
-option(CC_INSTALL "Install headers and CMake config" ON)
-
-# ============================================================================
-# C/C++ Standards
-# ============================================================================
-
-set(CMAKE_C_STANDARD 11)
-set(CMAKE_C_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-
-# ============================================================================
-# Compiler Detection
-# ============================================================================
-
-if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|IntelLLVM")
-    set(CC_COMPILER_GCC_LIKE TRUE)
-elseif(CMAKE_C_COMPILER_ID MATCHES "MSVC|Intel")
-    set(CC_COMPILER_MSVC_LIKE TRUE)
-endif()
-
-# ============================================================================
-# Architecture Detection
-# ============================================================================
-
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|i[3-6]86")
-    set(CC_ARCH_X86 TRUE)
-elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
-    set(CC_ARCH_ARM TRUE)
-endif()
-
-# ============================================================================
-# Compiler Flags
-# ============================================================================
-
-if(CC_COMPILER_GCC_LIKE)
-    # General optimization flags
-    add_compile_options(
-        -O3
-        -ffast-math
-        -fomit-frame-pointer
-        -funroll-loops
-    )
-    
-    # Architecture-specific flags
-    if(CC_ARCH_X86)
-        add_compile_options(-march=native)
-    elseif(CC_ARCH_ARM)
-        add_compile_options(-march=native)
-    endif()
-    
-    # Warnings
-    add_compile_options(
-        -Wall
-        -Wextra
-        -Wpedantic
-        -Wno-unused-parameter
-    )
-    
-elseif(CC_COMPILER_MSVC_LIKE)
-    add_compile_options(
-        /O2
-        /fp:fast
-        /W3
-    )
-endif()
-
-# ============================================================================
-# OpenMP
-# ============================================================================
-
-if(CC_ENABLE_OPENMP)
-    find_package(OpenMP)
-    if(OpenMP_C_FOUND)
-        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${OpenMP_C_FLAGS}")
-        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS}")
-    endif()
-endif()
-
-# ============================================================================
-# Configuration Header
-# ============================================================================
-
-configure_file(
-    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/CCConfig.h.in
-    ${CMAKE_CURRENT_BINARY_DIR}/include/CCConfig.h
-)
-
-# ============================================================================
-# Interface Library (Header-only)
-# ============================================================================
-
+option(CC_ENABLE_OPENMP "Enable OpenMP on project executables" OFF)
+option(CC_NATIVE "Native CPU tuning on project executables" OFF)
+option(CC_SANITIZE "Instrument project executables with ASan/UBSan" OFF)
+option(CC_FORCE_SCALAR "Disable SIMD backends" OFF)
+set(CC_CHROMA_INCLUDE_DIR "" CACHE PATH "Optional path to chroma.h (project executables)")
 add_library(ChromaCrusher INTERFACE)
 add_library(CC::ChromaCrusher ALIAS ChromaCrusher)
-
+target_compile_features(ChromaCrusher INTERFACE c_std_11 cxx_std_17)
 target_include_directories(ChromaCrusher INTERFACE
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
-    $<INSTALL_INTERFACE:include>
-)
-
-# Compile definitions based on options
-target_compile_definitions(ChromaCrusher INTERFACE
-    $<$<BOOL:${CC_USE_OKLAB}>:CC_USE_OKLAB=1>
-    $<$<BOOL:${CC_ENABLE_DITHER}>:CC_ENABLE_DITHER=1>
-    $<$<BOOL:${CC_ENABLE_ALPHA}>:CC_ENABLE_ALPHA=1>
-    $<$<BOOL:${CC_FIXED_POINT_DITHER}>:CC_FIXED_POINT_DITHER=1>
-)
-
-# Link math library on Unix
-if(UNIX AND NOT APPLE)
-    target_link_libraries(ChromaCrusher INTERFACE m)
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+if(NOT MSVC)
+  target_link_libraries(ChromaCrusher INTERFACE m)
 endif()
-
-# ============================================================================
-# Examples
-# ============================================================================
-
+target_compile_options(ChromaCrusher INTERFACE
+  $<$<COMPILE_LANG_AND_ID:C,GNU,Clang,AppleClang>:-ffp-contract=off>
+  $<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-ffp-contract=off>)
+if(CC_FORCE_SCALAR)
+  target_compile_definitions(ChromaCrusher INTERFACE CC_NO_SIMD)
+endif()
+if(CC_ENABLE_OPENMP)
+  find_package(OpenMP REQUIRED)
+endif()
+function(cc_executable name source)
+  add_executable(${name} ${source})
+  target_link_libraries(${name} PRIVATE CC::ChromaCrusher)
+  set_target_properties(${name} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO
+    CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+  if(CC_CHROMA_INCLUDE_DIR)
+    target_include_directories(${name} PRIVATE "${CC_CHROMA_INCLUDE_DIR}")
+    target_compile_definitions(${name} PRIVATE CC_USE_CHROMA)
+  endif()
+  if(CC_ENABLE_OPENMP)
+    if(source MATCHES "\\.cpp$")
+      target_link_libraries(${name} PRIVATE OpenMP::OpenMP_CXX)
+    else()
+      target_link_libraries(${name} PRIVATE OpenMP::OpenMP_C)
+    endif()
+  endif()
+  if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(${name} PRIVATE -pedantic -Wall -Wextra -Werror)
+    if(CC_NATIVE)
+      target_compile_options(${name} PRIVATE -march=native)
+    endif()
+    if(CC_SANITIZE)
+      target_compile_options(${name} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+      target_link_options(${name} PRIVATE -fsanitize=address,undefined)
+    endif()
+  elseif(MSVC)
+    target_compile_options(${name} PRIVATE /W4 /WX)
+  endif()
+endfunction()
+if(BUILD_TESTING AND CC_BUILD_TESTS)
+  cc_executable(cc_test tests/test_quantize.c)
+  cc_executable(cc_test_cpp tests/test_cpp.cpp)
+  add_test(NAME cc.core COMMAND cc_test)
+  add_test(NAME cc.cpp COMMAND cc_test_cpp)
+endif()
 if(CC_BUILD_EXAMPLES)
-    add_subdirectory(examples)
+  cc_executable(cc_basic examples/basic_quantize.c)
+  cc_executable(cc_train examples/kmeans_comparison.c)
+  cc_executable(cc_temporal examples/temporal_coherence.c)
+  cc_executable(cc_cpp examples/cpp_example.cpp)
 endif()
-
-# ============================================================================
-# Tests
-# ============================================================================
-
-if(CC_BUILD_TESTS)
-    enable_testing()
-    add_subdirectory(tests)
-endif()
-
-# ============================================================================
-# Benchmarks
-# ============================================================================
-
 if(CC_BUILD_BENCHMARKS)
-    add_subdirectory(benchmarks)
+  cc_executable(cc_bench benchmarks/bench_quantize.c)
 endif()
-
-# ============================================================================
-# Installation
-# ============================================================================
-
-if(CC_INSTALL)
-    include(GNUInstallDirs)
-    include(CMakePackageConfigHelpers)
-    
-    # Install headers
-    install(DIRECTORY include/
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-    )
-    
-    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/include/CCConfig.h
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-    )
-    
-    # Install CMake config
-    configure_package_config_file(
-        ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ChromaCrusherConfig.cmake.in
-        ${CMAKE_CURRENT_BINARY_DIR}/ChromaCrusherConfig.cmake
-        INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ChromaCrusher
-    )
-    
-    write_basic_package_version_file(
-        ${CMAKE_CURRENT_BINARY_DIR}/ChromaCrusherConfigVersion.cmake
-        VERSION ${PROJECT_VERSION}
-        COMPATIBILITY SameMajorVersion
-    )
-    
-    install(FILES
-        ${CMAKE_CURRENT_BINARY_DIR}/ChromaCrusherConfig.cmake
-        ${CMAKE_CURRENT_BINARY_DIR}/ChromaCrusherConfigVersion.cmake
-        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ChromaCrusher
-    )
-    
-    # Export targets
-    install(TARGETS ChromaCrusher
-        EXPORT ChromaCrusherTargets
-    )
-    
-    install(EXPORT ChromaCrusherTargets
-        FILE ChromaCrusherTargets.cmake
-        NAMESPACE CC::
-        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ChromaCrusher
-    )
-endif()
-
-# ============================================================================
-# Summary
-# ============================================================================
-
-message(STATUS "")
-message(STATUS "ChromaCrusher Configuration:")
-message(STATUS "  Version: ${PROJECT_VERSION}")
-message(STATUS "  Build examples: ${CC_BUILD_EXAMPLES}")
-message(STATUS "  Build tests: ${CC_BUILD_TESTS}")
-message(STATUS "  Build benchmarks: ${CC_BUILD_BENCHMARKS}")
-message(STATUS "  OpenMP: ${CC_ENABLE_OPENMP}")
-message(STATUS "  Oklab: ${CC_USE_OKLAB}")
-message(STATUS "  Dither: ${CC_ENABLE_DITHER}")
-message(STATUS "  Alpha: ${CC_ENABLE_ALPHA}")
-message(STATUS "  Fixed-point dither: ${CC_FIXED_POINT_DITHER}")
-message(STATUS "  Install: ${CC_INSTALL}")
-message(STATUS "")
+install(TARGETS ChromaCrusher EXPORT ChromaCrusherTargets)
+install(FILES include/ChromaCrusher.h include/ChromaCrusher.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+set(cc_config_dir ${CMAKE_INSTALL_LIBDIR}/cmake/ChromaCrusher)
+install(EXPORT ChromaCrusherTargets NAMESPACE CC:: DESTINATION ${cc_config_dir})
+configure_package_config_file(cmake/ChromaCrusherConfig.cmake.in
+  "${CMAKE_CURRENT_BINARY_DIR}/ChromaCrusherConfig.cmake" INSTALL_DESTINATION ${cc_config_dir})
+write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/ChromaCrusherConfigVersion.cmake"
+  VERSION ${PROJECT_VERSION} COMPATIBILITY SameMajorVersion)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/ChromaCrusherConfig.cmake"
+  "${CMAKE_CURRENT_BINARY_DIR}/ChromaCrusherConfigVersion.cmake" DESTINATION ${cc_config_dir})

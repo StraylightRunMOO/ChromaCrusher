@@ -1,0 +1,21 @@
+name: C11 and C++17
+on: [push, pull_request]
+jobs:
+  strict:
+    strategy:
+      matrix:
+        include:
+          - {os: ubuntu-latest, cc: gcc, cxx: g++, flags: -DCC_ENABLE_OPENMP=ON}
+          - {os: ubuntu-latest, cc: clang, cxx: clang++, flags: -DCC_SANITIZE=ON}
+          - {os: ubuntu-latest, cc: gcc, cxx: g++, flags: -DCC_FORCE_SCALAR=ON}
+          - {os: macos-latest, cc: clang, cxx: clang++, flags: ""}
+    runs-on: ${{ matrix.os }}
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+      OMP_NUM_THREADS: 4
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.flags }}
+      - run: cmake --build build --parallel
+      - run: ctest --test-dir build --output-on-failure

@@ -1,601 +1,178 @@
-/**
- * @file test_quantize.c
- * @brief Comprehensive test suite for ChromaCrusher
- * 
- * Tests cover:
- *   - Initialization and basic functionality
- *   - Palette generation (median-cut and K-means)
- *   - Quantization accuracy
- *   - SIMD implementations
- *   - Dithering
- *   - Edge cases and error handling
- */
-
+#include "ChromaCrusher.h"
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
-#include <assert.h>
-#include <math.h>
-#include <float.h>
-#include "../include/ChromaCrusher.h"
-
-/* Test statistics */
-static int tests_run = 0;
-static int tests_passed = 0;
-static int tests_failed = 0;
-
-/* Test macro */
-#define TEST(name) static void test_##name(void)
-#define RUN_TEST(name) do { \
-    printf("  Running %s... ", #name); \
-    fflush(stdout); \
-    tests_run++; \
-    test_##name(); \
-    tests_passed++; \
-    printf("PASSED\n"); \
-} while(0)
-
-#define ASSERT(cond) do { \
-    if (!(cond)) { \
-        printf("FAILED\n    Assertion failed: %s at line %d\n", #cond, __LINE__); \
-        tests_failed++; \
-        tests_passed--; \
-        return; \
-    } \
-} while(0)
-
-#define ASSERT_EQ(a, b) ASSERT((a) == (b))
-#define ASSERT_NE(a, b) ASSERT((a) != (b))
-#define ASSERT_LT(a, b) ASSERT((a) < (b))
-#define ASSERT_GT(a, b) ASSERT((a) > (b))
-#define ASSERT_LE(a, b) ASSERT((a) <= (b))
-#define ASSERT_GE(a, b) ASSERT((a) >= (b))
-#define ASSERT_NEAR(a, b, eps) ASSERT(fabs((a) - (b)) < (eps))
-
-/* ============================================================================
- * Test Cases
- * ============================================================================ */
-
-TEST(initialization) {
-    ChromaCrusherQuantizer q;
-    ColorRGB palette[CC_PALETTE_SIZE];
-    
-    /* Fill palette with gradient */
-    for (int i = 0; i < CC_PALETTE_SIZE; ++i) {
-        palette[i].r = (uint8_t)i;
-        palette[i].g = (uint8_t)(255 - i);
-        palette[i].b = 128;
+#define CHECK(x) do {if(!(x)){fprintf(stderr,"FAIL %s:%d: %s\n",__FILE__,__LINE__,#x);return 1;}}while(0)
+static uint32_t rng=UINT32_C(0x17923417);
+static uint32_t next(void){rng^=rng<<13;rng^=rng>>17;rng^=rng<<5;return rng;}
+static cc_rgb8 color(void){uint32_t r=next();cc_rgb8 c={(uint8_t)r,(uint8_t)(r>>8),(uint8_t)(r>>16)};return c;}
+static int test_color(void){
+    static const cc_rgb8 rgb[]={{0,0,0},{255,255,255},{255,0,0},{0,255,0},{0,0,255}};
+    static const cc_vec3 expected[]={{0,0,0},{1,0,0},{.627955f,.224863f,.125846f},{.866440f,-.233887f,.179498f},{.452014f,-.032457f,-.311528f}};
+    for(size_t i=0;i<5;i++){
+        cc_vec3 v;CHECK(cc_color_convert(rgb[i],CC_OKLAB,&v)==CC_OK);
+        CHECK(fabsf(v.x-expected[i].x)<2e-5f&&fabsf(v.y-expected[i].y)<2e-5f&&fabsf(v.z-expected[i].z)<2e-5f);
     }
-    
-    int ret = cc_initialize(&q, palette);
-    ASSERT_EQ(ret, 0);
-    ASSERT_EQ(q.initialized, 1);
-    ASSERT_NE(q.simd_level, CC_SCALAR); /* Should detect some SIMD on modern CPUs */
-    
-    /* Verify palette copied */
-    for (int i = 0; i < CC_PALETTE_SIZE; ++i) {
-        ASSERT_EQ(q.palette_rgb[i].r, (uint8_t)i);
-        ASSERT_EQ(q.palette_rgb[i].g, (uint8_t)(255 - i));
-        ASSERT_EQ(q.palette_rgb[i].b, 128);
+    for(int space=CC_RGB;space<=CC_OKLAB;space++)for(unsigned i=0;i<10000;i++){
+        cc_rgb8 c=color();cc_vec3 v;CHECK(cc_color_convert(c,(cc_space)space,&v)==CC_OK);
+        cc_rgb8 r=cc_inverse(v,(cc_space)space);
+        CHECK(cc_rgb_equal(c,r));
     }
+    return 0;
 }
-
-TEST(initialization_null) {
-    ChromaCrusherQuantizer q;
-    ColorRGB palette[CC_PALETTE_SIZE];
-    
-    /* NULL self should fail */
-    int ret = cc_initialize(NULL, palette);
-    ASSERT_EQ(ret, -1);
-    
-    /* NULL palette should fail */
-    ret = cc_initialize(&q, NULL);
-    ASSERT_EQ(ret, -1);
+static int test_search(void){
+    const size_t sizes[]={1,2,3,4,7,8,15,16,17,31,32,33,63,64,65,127,128,129,255,256};
+    cc_rgb8 pal[256],input[273];uint8_t ref[273],out[273];
+    for(unsigned space=CC_RGB;space<=CC_OKLAB;space++)for(size_t k=0;k<sizeof(sizes)/sizeof(*sizes);k++){
+        size_t n=sizes[k];for(size_t i=0;i<n;i++)pal[i]=color();
+        if(n>1)pal[n-1]=pal[0];
+        for(size_t i=0;i<273;i++)input[i]=color();
+        input[0]=pal[0];input[1]=pal[n-1];
+        cc_options o=cc_default_options();o.space=(cc_space)space;o.backend=CC_SCALAR;
+        o.weights[0]=2.0f;o.weights[1]=0.7f;
+        cc_plan scalar;CHECK(cc_plan_init(&scalar,pal,n,&o)==CC_OK);
+        CHECK(cc_quantize_batch(&scalar,input,273,ref,273)==CC_OK);
+        CHECK(ref[0]==0&&ref[1]==0);
+        /* Independent original-index brute force calculation. */
+        for(size_t i=0;i<273;i++){
+            cc_vec3 q;CHECK(cc_color_convert(input[i],o.space,&q)==CC_OK);
+            q.x*=sqrtf(o.weights[0]);q.y*=sqrtf(o.weights[1]);q.z*=sqrtf(o.weights[2]);
+            float best=INFINITY;size_t idx=0;
+            for(size_t j=0;j<n;j++){
+                cc_vec3 t;CHECK(cc_color_convert(pal[j],o.space,&t)==CC_OK);
+                t.x*=sqrtf(o.weights[0]);t.y*=sqrtf(o.weights[1]);t.z*=sqrtf(o.weights[2]);
+                float x=t.x-q.x,y=t.y-q.y,z=t.z-q.z,d=(x*x+y*y)+z*z;
+                if(d<best){best=d;idx=j;}
+            }
+            CHECK(ref[i]==idx);
+        }
+        for(int b=CC_SCALAR;b<=CC_NEON;b++){
+            if(!cc_backend_available((cc_backend)b))continue;
+            cc_plan p;o.backend=(cc_backend)b;CHECK(cc_plan_init(&p,pal,n,&o)==CC_OK);
+            CHECK(cc_quantize_batch(&p,input,273,out,273)==CC_OK);
+            CHECK(memcmp(ref,out,273)==0);
+            for(size_t i=0;i<273;i++){
+                cc_match a,z;CHECK(cc_quantize(&scalar,input[i],&a)==CC_OK&&cc_quantize(&p,input[i],&z)==CC_OK);
+                CHECK(a.index==z.index&&a.distance2==z.distance2);
+            }
+            cc_cache cache;CHECK(cc_cache_reset(&cache,&p)==CC_OK);
+            CHECK(cc_quantize_cached(&cache,input,273,out,273)==CC_OK&&memcmp(ref,out,273)==0);
+            CHECK(cc_quantize_cached(&cache,input,273,out,273)==CC_OK&&memcmp(ref,out,273)==0);
+        }
+    }
+    cc_plan p;cc_options o=cc_default_options();
+    CHECK(cc_plan_init(&p,pal,3,&o)==CC_OK);
+    size_t n=p.count;CHECK(cc_plan_init(&p,pal,0,&o)==CC_EINVAL&&p.count==n);
+    o.weights[0]=NAN;CHECK(cc_plan_init(&p,pal,3,&o)==CC_EINVAL&&p.count==n);
+    memset(out,0xa5,sizeof(out));CHECK(cc_quantize_batch(&p,input,273,out,272)==CC_ECAP&&out[0]==0xa5);
+    CHECK(cc_quantize_batch(&p,NULL,0,NULL,0)==CC_OK);
+    CHECK(cc_quantize_batch(&p,input,SIZE_MAX,out,273)==CC_EINVAL);
+    double mse=42;out[0]=255;CHECK(cc_mse(&p,input,out,1,&mse)==CC_EINVAL&&mse==42);
+    return 0;
 }
-
-TEST(quantize_basic) {
-    ChromaCrusherQuantizer q;
-    ColorRGB palette[CC_PALETTE_SIZE];
-    
-    /* Create a full palette with 256 distinct grayscale colors */
-    for (int i = 0; i < CC_PALETTE_SIZE; ++i) {
-        palette[i].r = (uint8_t)i;
-        palette[i].g = (uint8_t)i;
-        palette[i].b = (uint8_t)i;
+static int test_alpha_temporal(void){
+    cc_rgba8 rgba[]={{255,0,0,0},{255,0,0,255},{255,0,0,64}};
+    for(int b=CC_SCALAR;b<=CC_NEON;b++)if(cc_backend_available((cc_backend)b)){
+        cc_options o=cc_default_options();o.backend=(cc_backend)b;
+        cc_plan p;cc_match m;CHECK(cc_plan_init_rgba(&p,rgba,3,&o)==CC_OK);
+        CHECK(cc_quantize_rgba(&p,rgba[2],&m)==CC_OK&&m.index==2&&m.distance2==0);
+        cc_rgb8 r={255,0,0};CHECK(cc_quantize(&p,r,&m)==CC_OK&&m.index==1);
+        cc_rgba8 bigger[33];for(size_t i=0;i<33;i++){bigger[i]=rgba[0];bigger[i].a=(uint8_t)(i*7u);}
+        CHECK(cc_plan_init_rgba(&p,bigger,33,&o)==CC_OK);
+        for(size_t i=0;i<33;i++)CHECK(cc_quantize_rgba(&p,bigger[i],&m)==CC_OK&&m.index==i);
     }
-    
-    cc_initialize(&q, palette);
-    
-    /* Quantize various colors - verify we get close matches */
-    for (int i = 0; i < 256; i += 16) {
-        ColorRGB c = {(uint8_t)i, (uint8_t)i, (uint8_t)i};
-        uint8_t idx = cc_quantize(&q, &c);
-        /* Should find a valid palette index */
-        ASSERT_LT(idx, CC_PALETTE_SIZE);
-        /* The returned color should be very close to the query */
-        int dr = (int)palette[idx].r - (int)c.r;
-        int dg = (int)palette[idx].g - (int)c.g;
-        int db = (int)palette[idx].b - (int)c.b;
-        int dist = dr*dr + dg*dg + db*db;
-        /* With 256 grayscale levels, should be within 3 levels */
-        ASSERT_LE(dist, 27);  /* (3^2) * 3 = 27 */
+    cc_plan p;cc_rgb8 pal[2]={{0,0,0},{255,255,255}},in[4]={{127,127,127},{128,128,128},{255,255,255},{0,0,0}};
+    cc_options o=cc_default_options();o.space=CC_RGB;
+    CHECK(cc_plan_init(&p,pal,2,&o)==CC_OK);
+    uint8_t prev[4]={1,0,0,255},out[4];size_t retained=0;
+    CHECK(cc_quantize_temporal(&p,in,4,prev,.03f,out,4,&retained)==CC_OK);
+    CHECK(out[0]==1&&out[1]==0&&out[2]==1&&out[3]==0&&retained==2);
+    CHECK(cc_quantize_temporal(&p,in,4,prev,.03f,prev,4,&retained)==CC_OK&&memcmp(prev,out,4)==0);
+    for(size_t i=0;i<4;i++){
+        cc_match best;CHECK(cc_quantize(&p,in[i],&best)==CC_OK);
+        cc_vec3 q;CHECK(cc_color_convert(in[i],CC_RGB,&q)==CC_OK);
+        CHECK(cc_query_dist(&p,out[i],q,0)-best.distance2<=.03f+1e-6f);
     }
+    return 0;
 }
-
-TEST(quantize_null) {
-    ColorRGB c = {128, 128, 128};
-    
-    /* NULL quantizer should return 0 */
-    uint8_t idx = cc_quantize(NULL, &c);
-    ASSERT_EQ(idx, 0);
-    
-    /* Uninitialized quantizer should return 0 */
-    ChromaCrusherQuantizer q;
-    memset(&q, 0, sizeof(q));
-    idx = cc_quantize(&q, &c);
-    ASSERT_EQ(idx, 0);
+static int test_training(void){
+    cc_palette_workspace *w=malloc(cc_palette_workspace_bytes());CHECK(w!=NULL);
+    cc_rgb8 input[4096],med[256],km[256];float weights[4096];
+    cc_palette_options opts=cc_default_palette_options();cc_palette_stats a,b;
+    for(size_t i=0;i<4096;i++){input[i]=color();weights[i]=(float)(i%7u);}
+    for(int space=CC_RGB;space<=CC_OKLAB;space++){
+        opts.space=(cc_space)space;opts.algorithm=CC_MEDIAN_CUT;
+        CHECK(cc_palette_build(w,input,4096,weights,32,&opts,med,256,&a)==CC_OK&&a.count==32);
+        opts.algorithm=CC_KMEANS;opts.iterations=8;
+        CHECK(cc_palette_build(w,input,4096,weights,32,&opts,km,256,&b)==CC_OK&&b.count==32);
+        CHECK(b.distortion<=a.distortion+1e-9&&b.iterations<=8);
+        cc_rgb8 again[256];cc_palette_stats c;
+        CHECK(cc_palette_build(w,input,4096,weights,32,&opts,again,256,&c)==CC_OK&&memcmp(km,again,32*sizeof(*km))==0);
+    }
+    cc_rgb8 single={13,81,229};input[0]=single;input[1]=single;weights[0]=1;weights[1]=4;
+    CHECK(cc_palette_build(w,input,2,weights,256,NULL,km,256,&b)==CC_OK&&b.count==1&&cc_rgb_equal(single,km[0]));
+    opts.space=CC_RGB;opts.algorithm=CC_KMEANS;opts.iterations=10;
+    input[0]=(cc_rgb8){0,0,0};input[1]=(cc_rgb8){255,255,255};weights[0]=3;weights[1]=1;
+    CHECK(cc_palette_build(w,input,2,weights,1,&opts,km,1,&b)==CC_OK&&km[0].r==64);
+    weights[1]=NAN;CHECK(cc_palette_build(w,input,2,weights,1,&opts,km,1,&b)==CC_EINVAL);
+    weights[1]=0;weights[0]=0;CHECK(cc_palette_build(w,input,2,weights,1,&opts,km,1,&b)==CC_EINVAL);
+    CHECK(cc_palette_build(w,input,2,NULL,256,&opts,km,255,&b)==CC_ECAP);
+    free(w);return 0;
 }
-
-TEST(palette_median_cut_basic) {
-    /* Create image with 4 distinct colors */
-    ColorRGB image[100];
-    for (int i = 0; i < 25; ++i) image[i] = (ColorRGB){255, 0, 0};    /* Red */
-    for (int i = 25; i < 50; ++i) image[i] = (ColorRGB){0, 255, 0};   /* Green */
-    for (int i = 50; i < 75; ++i) image[i] = (ColorRGB){0, 0, 255};   /* Blue */
-    for (int i = 75; i < 100; ++i) image[i] = (ColorRGB){255, 255, 0}; /* Yellow */
-    
-    ColorRGB palette[16];
-    int ret = cc_generate_palette_median_cut(image, 100, palette, 4);
-    ASSERT_EQ(ret, 0);
-    
-    /* Should find colors close to the originals */
-    int found_red = 0, found_green = 0, found_blue = 0, found_yellow = 0;
-    for (int i = 0; i < 4; ++i) {
-        if (palette[i].r > 200 && palette[i].g < 50 && palette[i].b < 50) found_red = 1;
-        if (palette[i].r < 50 && palette[i].g > 200 && palette[i].b < 50) found_green = 1;
-        if (palette[i].r < 50 && palette[i].g < 50 && palette[i].b > 200) found_blue = 1;
-        if (palette[i].r > 200 && palette[i].g > 200 && palette[i].b < 50) found_yellow = 1;
+static int test_alignment(void){
+    cc_align_workspace w;cc_rgb8 old[8],nextpal[8],out[8];uint8_t perm[8];
+    for(size_t i=0;i<8;i++)old[i]=color();
+    for(size_t i=0;i<8;i++)nextpal[i]=old[7-i];
+    CHECK(cc_palette_align(&w,old,nextpal,8,CC_OKLAB,out,8,perm)==CC_OK);
+    for(size_t i=0;i<8;i++)CHECK(cc_rgb_equal(out[i],old[i])&&perm[i]==7-i);
+    /* Independent brute force 4! oracle. */
+    for(unsigned t=0;t<100;t++){
+        for(size_t i=0;i<4;i++){old[i]=color();nextpal[i]=color();}
+        CHECK(cc_palette_align(&w,old,nextpal,4,CC_OKLAB,out,4,perm)==CC_OK);
+        double got=0,best=INFINITY;
+        for(size_t i=0;i<4;i++)got+=(double)cc_dist3(cc_transform_lut(old[i],CC_OKLAB,NULL),cc_transform_lut(out[i],CC_OKLAB,NULL));
+        for(size_t a=0;a<4;a++)for(size_t b=0;b<4;b++)if(a!=b)for(size_t c=0;c<4;c++)if(c!=a&&c!=b){
+            size_t ids[4]={a,b,c,6-a-b-c};double cost=0;
+            for(size_t i=0;i<4;i++)cost+=(double)cc_dist3(cc_transform_lut(old[i],CC_OKLAB,NULL),cc_transform_lut(nextpal[ids[i]],CC_OKLAB,NULL));
+            if(cost<best)best=cost;
+        }
+        CHECK(fabs(got-best)<1e-8);
     }
-    
-    ASSERT(found_red);
-    ASSERT(found_green);
-    ASSERT(found_blue);
-    ASSERT(found_yellow);
+    return 0;
 }
-
-TEST(palette_median_cut_null) {
-    ColorRGB image[10];
-    ColorRGB palette[16];
-    
-    /* NULL image should fail */
-    int ret = cc_generate_palette_median_cut(NULL, 10, palette, 4);
-    ASSERT_EQ(ret, -1);
-    
-    /* NULL palette should fail */
-    ret = cc_generate_palette_median_cut(image, 10, NULL, 4);
-    ASSERT_EQ(ret, -1);
-    
-    /* Zero pixels should fail */
-    ret = cc_generate_palette_median_cut(image, 0, palette, 4);
-    ASSERT_EQ(ret, -1);
-    
-    /* Zero target colors should fail */
-    ret = cc_generate_palette_median_cut(image, 10, palette, 0);
-    ASSERT_EQ(ret, -1);
+static int test_dither(void){
+    cc_rgb8 pal[2]={{0,0,0},{255,255,255}},in[81];
+    cc_plan p;cc_options o=cc_default_options();o.space=CC_RGB;
+    CHECK(cc_plan_init(&p,pal,2,&o)==CC_OK);
+    for(size_t width=1;width<=9;width++)for(size_t height=1;height<=9;height++){
+        size_t n=width*height,sz=cc_dither_workspace_bytes(width);
+        void *ws=malloc(sz);CHECK(ws!=NULL);uint8_t q[81],f[81];
+        for(size_t i=0;i<n;i++)in[i]=pal[1];
+        CHECK(cc_quantize_dither(&p,in,n,width,height,CC_DITHER_Q8,ws,sz,q,81)==CC_OK);
+        for(size_t i=0;i<n;i++)CHECK(q[i]==1);
+        for(size_t i=0;i<n;i++){in[i].r=(uint8_t)(128u+i%3u);in[i].g=in[i].r;in[i].b=in[i].r;}
+        CHECK(cc_quantize_dither(&p,in,n,width,height,CC_DITHER_Q8,ws,sz,q,81)==CC_OK);
+        CHECK(cc_quantize_dither(&p,in,n,width,height,CC_DITHER_FLOAT,ws,sz,f,81)==CC_OK);
+        for(size_t i=0;i<n;i++)CHECK(q[i]<2&&f[i]<2);
+        memset(q,0xa5,sizeof(q));
+        CHECK(cc_quantize_dither(&p,in,n,width,height,CC_DITHER_Q8,ws,sz-1,q,81)==CC_ECAP&&q[0]==0xa5);
+        free(ws);
+    }
+    CHECK(cc_dither_workspace_bytes(SIZE_MAX)==0);
+    CHECK(cc_round_div(-21,42)==-1&&cc_round_div(21,42)==1);
+    return 0;
 }
-
-TEST(palette_kmeans_basic) {
-    /* Create image with 4 distinct color clusters - use deterministic values */
-    ColorRGB image[400];
-    
-    /* Cluster 1: Pure Red region */
-    for (int i = 0; i < 100; ++i) {
-        image[i].r = 250;
-        image[i].g = 10;
-        image[i].b = 10;
-    }
-    
-    /* Cluster 2: Pure Green region */
-    for (int i = 100; i < 200; ++i) {
-        image[i].r = 10;
-        image[i].g = 250;
-        image[i].b = 10;
-    }
-    
-    /* Cluster 3: Pure Blue region */
-    for (int i = 200; i < 300; ++i) {
-        image[i].r = 10;
-        image[i].g = 10;
-        image[i].b = 250;
-    }
-    
-    /* Cluster 4: White region */
-    for (int i = 300; i < 400; ++i) {
-        image[i].r = 250;
-        image[i].g = 250;
-        image[i].b = 250;
-    }
-    
-    ColorRGB palette[16];
-    int iterations = cc_generate_palette_kmeans(image, 400, palette, 4, 100);
-    
-    ASSERT_GE(iterations, 0);  /* Should succeed */
-    ASSERT_LE(iterations, 100); /* Should not exceed max iterations */
-    
-    /* Should find colors close to the cluster centers */
-    int found_red = 0, found_green = 0, found_blue = 0, found_white = 0;
-    for (int i = 0; i < 4; ++i) {
-        if (palette[i].r > 200 && palette[i].g < 100 && palette[i].b < 100) found_red = 1;
-        if (palette[i].r < 100 && palette[i].g > 200 && palette[i].b < 100) found_green = 1;
-        if (palette[i].r < 100 && palette[i].g < 100 && palette[i].b > 200) found_blue = 1;
-        if (palette[i].r > 200 && palette[i].g > 200 && palette[i].b > 200) found_white = 1;
-    }
-    
-    ASSERT(found_red);
-    ASSERT(found_green);
-    ASSERT(found_blue);
-    ASSERT(found_white);
+static int test_parallel(void){
+    enum{N=65537};cc_rgb8 *in=malloc(N*sizeof(*in));uint8_t *a=malloc(N),*b=malloc(N);
+    CHECK(in&&a&&b);cc_rgb8 pal[17];for(size_t i=0;i<17;i++)pal[i]=color();
+    for(size_t i=0;i<N;i++)in[i]=color();
+    cc_plan p;CHECK(cc_plan_init(&p,pal,17,NULL)==CC_OK);
+    for(size_t i=0;i<N;i++){cc_match m;CHECK(cc_quantize(&p,in[i],&m)==CC_OK);a[i]=m.index;}
+    CHECK(cc_quantize_batch(&p,in,N,b,N)==CC_OK&&memcmp(a,b,N)==0);
+    size_t retained;CHECK(cc_quantize_temporal(&p,in,N,b,0,b,N,&retained)==CC_OK&&memcmp(a,b,N)==0&&retained==N);
+    free(in);free(a);free(b);return 0;
 }
-
-TEST(palette_kmeans_convergence) {
-    /* Image with fewer pixels than target colors */
-    ColorRGB image[10];
-    for (int i = 0; i < 10; ++i) {
-        image[i] = (ColorRGB){(uint8_t)(i * 25), 0, 0};
-    }
-    
-    ColorRGB palette[32];
-    int iterations = cc_generate_palette_kmeans(image, 10, palette, 32, 100);
-    
-    /* Should handle gracefully and return all unique colors */
-    ASSERT_GE(iterations, 0);
-}
-
-TEST(quantize_batch) {
-    ChromaCrusherQuantizer q;
-    ColorRGB palette[CC_PALETTE_SIZE];
-    
-    /* Create simple palette */
-    for (int i = 0; i < 256; ++i) {
-        palette[i].r = (uint8_t)i;
-        palette[i].g = (uint8_t)i;
-        palette[i].b = (uint8_t)i;
-    }
-    
-    cc_initialize(&q, palette);
-    
-    /* Create test pixels */
-    ColorRGB pixels[1000];
-    uint8_t output[1000];
-    
-    for (int i = 0; i < 1000; ++i) {
-        pixels[i].r = (uint8_t)(i % 256);
-        pixels[i].g = (uint8_t)(i % 256);
-        pixels[i].b = (uint8_t)(i % 256);
-    }
-    
-    cc_quantize_batch(&q, pixels, output, 1000);
-    
-    /* Verify outputs are valid palette indices */
-    for (int i = 0; i < 1000; ++i) {
-        ASSERT_LT(output[i], CC_PALETTE_SIZE);
-    }
-}
-
-TEST(mse_calculation) {
-    ColorRGB original[4] = {
-        {255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 255}
-    };
-    
-    ColorRGB palette[4] = {
-        {255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 255}
-    };
-    
-    uint8_t quantized[4] = {0, 1, 2, 3};
-    
-    double mse = cc_calculate_mse(original, palette, quantized, 4);
-    ASSERT_EQ(mse, 0.0);  /* Perfect match */
-    
-    double psnr = cc_calculate_psnr(mse);
-    ASSERT_EQ(psnr, 100.0);  /* Max PSNR for perfect match */
-}
-
-TEST(mse_with_error) {
-    ColorRGB original[1] = {{255, 255, 255}};
-    ColorRGB palette[2] = {{0, 0, 0}, {128, 128, 128}};
-    uint8_t quantized[1] = {0};  /* Quantized to black */
-    
-    double mse = cc_calculate_mse(original, palette, quantized, 1);
-    /* MSE = (255^2 + 255^2 + 255^2) / 3 = 65025 */
-    ASSERT_NEAR(mse, 65025.0, 1.0);
-    
-    double psnr = cc_calculate_psnr(mse);
-    /* PSNR = 10 * log10(255^2 / 65025) = 0 */
-    ASSERT_NEAR(psnr, 0.0, 0.1);
-}
-
-TEST(simd_detection) {
-    SimdLevel level = detect_simd();
-    
-    /* Should detect at least scalar */
-    ASSERT_GE(level, CC_SCALAR);
-    ASSERT_LE(level, CC_NEON);
-    
-    /* On x86, should detect SSE at minimum on modern CPUs */
-#if defined(CC_X86)
-    printf("\n    SIMD detected: %s ", 
-           level == CC_AVX512 ? "AVX-512" :
-           level == CC_AVX2 ? "AVX2" :
-           level == CC_SSE ? "SSE" : "Scalar");
-#endif
-}
-
-TEST(coherent_cache) {
-    ChromaCrusherQuantizer q;
-    ColorRGB palette[CC_PALETTE_SIZE];
-    
-    /* Simple palette */
-    for (int i = 0; i < 256; ++i) {
-        palette[i].r = (uint8_t)i;
-        palette[i].g = 0;
-        palette[i].b = 0;
-    }
-    
-    cc_initialize(&q, palette);
-    
-    /* Quantize same color multiple times - should use cache */
-    ColorRGB c = {128, 0, 0};
-    
-    uint8_t idx1 = cc_quantize(&q, &c);
-    size_t cache1 = q.last_match_idx;
-    
-    uint8_t idx2 = cc_quantize(&q, &c);
-    size_t cache2 = q.last_match_idx;
-    
-    ASSERT_EQ(idx1, idx2);
-    ASSERT_EQ(cache1, cache2);  /* Cache should be consistent */
-}
-
-TEST(temporal_coherence) {
-    ChromaCrusherQuantizer q;
-    ColorRGB palette[CC_PALETTE_SIZE];
-    
-    /* Simple palette */
-    for (int i = 0; i < 256; ++i) {
-        palette[i].r = (uint8_t)i;
-        palette[i].g = (uint8_t)i;
-        palette[i].b = (uint8_t)i;
-    }
-    
-    cc_initialize(&q, palette);
-    
-    /* Create similar frames */
-    ColorRGB frame1[100];
-    ColorRGB frame2[100];
-    uint8_t prev_indices[100];
-    uint8_t output[100];
-    
-    for (int i = 0; i < 100; ++i) {
-        frame1[i] = (ColorRGB){128, 128, 128};
-        frame2[i] = (ColorRGB){130, 130, 130};  /* Slight change */
-    }
-    
-    cc_quantize_batch(&q, frame1, prev_indices, 100);
-    
-    /* Use temporal coherence */
-    cc_quantize_batch_with_hints(&q, frame2, output, prev_indices, frame1, 100, 10);
-    
-    /* Most pixels should be reused */
-    int reused = 0;
-    for (int i = 0; i < 100; ++i) {
-        if (output[i] == prev_indices[i]) reused++;
-    }
-    
-    ASSERT_GT(reused, 50);  /* More than half should be reused */
-}
-
-TEST(dynamic_hist_shift) {
-    /* Test that different target colors use appropriate histogram shifts */
-    ColorRGB image[1000];
-    for (int i = 0; i < 1000; ++i) {
-        image[i].r = (uint8_t)(rand() % 256);
-        image[i].g = (uint8_t)(rand() % 256);
-        image[i].b = (uint8_t)(rand() % 256);
-    }
-    
-    ColorRGB palette[256];
-    
-    /* Small palette - should use finer bins */
-    int ret = cc_generate_palette_median_cut(image, 1000, palette, 16);
-    ASSERT_EQ(ret, 0);
-    
-    /* Large palette - should use coarser bins */
-    ret = cc_generate_palette_median_cut(image, 1000, palette, 256);
-    ASSERT_EQ(ret, 0);
-}
-
-#if CC_ENABLE_DITHER
-TEST(dither_basic) {
-    ChromaCrusherQuantizer q;
-    ColorRGB palette[CC_PALETTE_SIZE];
-    
-    /* 2-color palette for clear dithering effect */
-    palette[0] = (ColorRGB){0, 0, 0};
-    palette[1] = (ColorRGB){255, 255, 255};
-    for (int i = 2; i < CC_PALETTE_SIZE; ++i) {
-        palette[i] = (ColorRGB){0, 0, 0};
-    }
-    
-    cc_initialize(&q, palette);
-    
-    /* Create gray image */
-    ColorRGB image[100];
-    uint8_t output[100];
-    
-    for (int i = 0; i < 100; ++i) {
-        image[i] = (ColorRGB){128, 128, 128};
-    }
-    
-    cc_quantize_dither(&q, image, output, 10, 10);
-    
-    /* Verify output is valid */
-    for (int i = 0; i < 100; ++i) {
-        ASSERT_LT(output[i], CC_PALETTE_SIZE);
-    }
-}
-
-TEST(dither_null) {
-    ChromaCrusherQuantizer q;
-    ColorRGB palette[CC_PALETTE_SIZE] = {{0}};
-    ColorRGB image[100];
-    uint8_t output[100];
-    
-    cc_initialize(&q, palette);
-    
-    /* NULL quantizer should return silently */
-    cc_quantize_dither(NULL, image, output, 10, 10);
-    
-    /* NULL image should return silently */
-    cc_quantize_dither(&q, NULL, output, 10, 10);
-    
-    /* NULL output should return silently */
-    cc_quantize_dither(&q, image, NULL, 10, 10);
-    
-    /* Invalid dimensions should return silently */
-    cc_quantize_dither(&q, image, output, 0, 10);
-    cc_quantize_dither(&q, image, output, 10, 0);
-}
-#endif
-
-TEST(color_conversions) {
-    /* Test RGB to YCbCr conversion */
-    ColorRGB rgb = {255, 128, 0};
-    float y, cb, cr;
-    
-    ColorRGB_to_ycbcr(&rgb, &y, &cb, &cr);
-    
-    /* Y should be in [0, 1] */
-    ASSERT_GE(y, 0.0f);
-    ASSERT_LE(y, 1.0f);
-    
-    /* Cb, Cr should be in [-0.5, 0.5] */
-    ASSERT_GE(cb, -0.5f);
-    ASSERT_LE(cb, 0.5f);
-    ASSERT_GE(cr, -0.5f);
-    ASSERT_LE(cr, 0.5f);
-}
-
-#if CC_USE_OKLAB
-TEST(oklab_conversion) {
-    /* Test RGB to Oklab conversion */
-    ColorRGB rgb = {128, 128, 128};
-    ColorOklab oklab;
-    
-    ColorRGB_to_oklab(&rgb, &oklab);
-    
-    /* L should be in reasonable range */
-    ASSERT_GE(oklab.L, 0.0f);
-    ASSERT_LE(oklab.L, 1.0f);
-}
-
-TEST(oklab_distance) {
-    ColorOklab a = {0.5f, 0.0f, 0.0f};
-    ColorOklab b = {0.5f, 0.0f, 0.0f};
-    ColorOklab c = {0.0f, 0.5f, 0.0f};
-    
-    float dist_same = oklab_distance_sq(&a, &b);
-    float dist_diff = oklab_distance_sq(&a, &c);
-    
-    ASSERT_EQ(dist_same, 0.0f);
-    ASSERT_GT(dist_diff, 0.0f);
-}
-#endif
-
-TEST(morton_code) {
-    /* Test Morton code generation */
-    ColorRGB c1 = {0, 0, 0};
-    ColorRGB c2 = {255, 255, 255};
-    ColorRGB c3 = {128, 128, 128};
-    
-    uint32_t m1 = ColorRGB_morton_code(&c1);
-    uint32_t m2 = ColorRGB_morton_code(&c2);
-    uint32_t m3 = ColorRGB_morton_code(&c3);
-    
-    ASSERT_EQ(m1, 0);
-    ASSERT_GT(m2, m1);
-    ASSERT_GT(m3, m1);
-    ASSERT_LT(m3, m2);
-}
-
-TEST(edge_cases) {
-    /* Single pixel image */
-    ColorRGB image[1] = {{128, 128, 128}};
-    ColorRGB palette[16];
-    
-    int ret = cc_generate_palette_median_cut(image, 1, palette, 16);
-    ASSERT_EQ(ret, 0);
-    
-    /* All same color */
-    ColorRGB same[100];
-    for (int i = 0; i < 100; ++i) {
-        same[i] = (ColorRGB){50, 100, 150};
-    }
-    
-    ret = cc_generate_palette_median_cut(same, 100, palette, 16);
-    ASSERT_EQ(ret, 0);
-}
-
-/* ============================================================================
- * Main
- * ============================================================================ */
-
-int main(int argc, char** argv) {
-    (void)argc; (void)argv;
-    
-    /* Seed random for deterministic tests */
-    srand(42);
-    
-    printf("=== ChromaCrusher Test Suite ===\n\n");
-    
-    /* Run all tests */
-    RUN_TEST(initialization);
-    RUN_TEST(initialization_null);
-    RUN_TEST(quantize_basic);
-    RUN_TEST(quantize_null);
-    RUN_TEST(palette_median_cut_basic);
-    RUN_TEST(palette_median_cut_null);
-    RUN_TEST(palette_kmeans_basic);
-    RUN_TEST(palette_kmeans_convergence);
-    RUN_TEST(quantize_batch);
-    RUN_TEST(mse_calculation);
-    RUN_TEST(mse_with_error);
-    RUN_TEST(simd_detection);
-    RUN_TEST(coherent_cache);
-    RUN_TEST(temporal_coherence);
-    RUN_TEST(dynamic_hist_shift);
-#if CC_ENABLE_DITHER
-    RUN_TEST(dither_basic);
-    RUN_TEST(dither_null);
-#endif
-    RUN_TEST(color_conversions);
-#if CC_USE_OKLAB
-    RUN_TEST(oklab_conversion);
-    RUN_TEST(oklab_distance);
-#endif
-    RUN_TEST(morton_code);
-    RUN_TEST(edge_cases);
-    
-    /* Summary */
-    printf("\n=== Test Summary ===\n");
-    printf("Tests run:    %d\n", tests_run);
-    printf("Tests passed: %d\n", tests_passed);
-    printf("Tests failed: %d\n", tests_failed);
-    
-    if (tests_failed > 0) {
-        printf("\nSOME TESTS FAILED\n");
-        return 1;
-    }
-    
-    printf("\nALL TESTS PASSED\n");
+int main(void){
+    if(test_color()||test_search()||test_alpha_temporal()||test_training()||test_alignment()||test_dither()||test_parallel())return 1;
+    printf("PASS: reference transforms, exact backend/tails/ties, RGBA, bounded temporal, weighted training, optimal assignment, dithering, parallel (%s)\n",cc_backend_name(cc_detect_backend()));
     return 0;
 }
